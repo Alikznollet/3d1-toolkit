@@ -103,7 +103,7 @@ The imported blueprints are all moved into their own collection called `REF`.
 
 ---
 
-### **UV Stack & Offset (CTRL + SHIFT + D)**
+### **UV Stack & Offset (CTRL + SHIFT + X)**
 
 <br>
 <div align="center">
