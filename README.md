@@ -100,3 +100,26 @@ The imported blueprints are all moved into their own collection called `REF`.
 
 > [!NOTE]
 > Make the `REF` collection non-selectable by toggling the arrow icon in your Outliner, that way you don't accidentally select the blueprints while working.
+
+---
+
+### **UV Stack & Offset (CTRL + SHIFT + D)**
+
+<br>
+<div align="center">
+  <img src="./assets/UVStack.gif" width="500" alt="Stacking and offsetting UV islands">
+  <br>
+  <sub><em>Stacking duplicate UV islands and offsetting them out of the 0–1 space.</em></sub>
+</div>
+<br>
+
+Place and scale your master UV island inside the `0–1` UV space, select it along with any duplicate islands in the **UV Editor**, and press the keybind (or access it via **Right-Click > Stack & Offset UVs (+1 X)** or the **DAE Toolkit** `N`-panel) to stack and offset them in one step.
+
+#### ⚡ What it automates:
+- **Smart Master Detection:** Automatically detects your placed island inside the `0–1` UV square as the target master (or use `Shift + Right-Click` to place the 2D cursor inside a specific island to override it).
+- **1:1 UV Matching:** Copies exact per-loop UV coordinates for identical duplicated geometry—or uniformly scales and centers mismatched islands without distorting proportions.
+- **Baking-Safe Offset:** Shifts all stacked duplicates by `X + 1.0` outside the `0–1` tile so they share the exact same texture space without causing overlapping-UV baking artifacts.
+- **Multi-Object Support:** Works across multiple mesh objects simultaneously when edited together in Edit Mode.
+
+> [!NOTE]
+> Use the **Adjust Last Operation** panel in the bottom-left corner of the UV Editor after running the tool to customize the **X Offset** or toggle **Exact Loop Copy** and **Match Scale**.
