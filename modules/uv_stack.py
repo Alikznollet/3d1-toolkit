@@ -1,314 +1,642 @@
+from collections import deque
+from contextlib import nullcontext
+from dataclasses import dataclass
 import bpy
 import bmesh
 from mathutils import Vector
 
-
-def get_uv_islands(bm, uv_layer, sync_selection, only_selected=True):
-    """Groups faces into UV islands based on shared UV coordinates."""
-    candidate_faces = []
-    for f in bm.faces:
-        if not only_selected:
-            candidate_faces.append(f)
-        elif sync_selection:
-            if f.select:
-                candidate_faces.append(f)
-        else:
-            if f.select and any(l[uv_layer].select for l in f.loops):
-                candidate_faces.append(f)
-
-    visited = set()
-    islands = []
-    uv_to_faces = {}
-
-    for f in candidate_faces:
-        for loop in f.loops:
-            if only_selected and not sync_selection and not loop[uv_layer].select:
-                continue
-            uv = loop[uv_layer].uv
-            key = (loop.vert.index, round(uv.x, 5), round(uv.y, 5))
-            uv_to_faces.setdefault(key, []).append(f)
-
-    for f in candidate_faces:
-        if f in visited:
-            continue
-        island = []
-        stack = [f]
-        visited.add(f)
-        while stack:
-            curr = stack.pop()
-            island.append(curr)
-            for loop in curr.loops:
-                uv = loop[uv_layer].uv
-                key = (loop.vert.index, round(uv.x, 5), round(uv.y, 5))
-                for neighbor in uv_to_faces.get(key, []):
-                    if neighbor not in visited:
-                        visited.add(neighbor)
-                        stack.append(neighbor)
-        islands.append(island)
-
-    return islands
+UV_EPS = 1e-4
+WELD_EPS_SQ = 1e-10
+HOVER_PIXEL_RADIUS = 16.0
 
 
-def get_island_bounds(island, uv_layer):
-    """Returns (min_v, max_v, center, size) for a UV island."""
-    xs = [l[uv_layer].uv.x for f in island for l in f.loops]
-    ys = [l[uv_layer].uv.y for f in island for l in f.loops]
-    min_v = Vector((min(xs), min(ys)))
-    max_v = Vector((max(xs), max(ys)))
-    return min_v, max_v, (min_v + max_v) * 0.5, max_v - min_v
+@dataclass
+class UVIsland:
+    obj: bpy.types.Object
+    faces: list[bmesh.types.BMFace]
+    min_u: float
+    min_v: float
+    max_u: float
+    max_v: float
+    centroid: Vector
+    loop_count: int
+    signature: tuple[tuple[int, int], ...]
 
-
-def try_exact_topology_copy(master_island, m_uv_layer, target_island, t_uv_layer, offset):
-    """Copies exact per-loop UVs if both islands share identical face/loop structure."""
-    if len(master_island) != len(target_island):
-        return False
-
-    m_faces = sorted(master_island, key=lambda f: f.index)
-    t_faces = sorted(target_island, key=lambda f: f.index)
-
-    for mf, tf in zip(m_faces, t_faces):
-        if len(mf.loops) != len(tf.loops):
-            return False
-
-    for mf, tf in zip(m_faces, t_faces):
-        for ml, tl in zip(mf.loops, tf.loops):
-            tl[t_uv_layer].uv = ml[m_uv_layer].uv + offset
-
-    return True
-
-
-def select_island(island, uv_layer, sync_selection):
-    """Selects all faces/loops of a UV island."""
-    for f in island:
-        if sync_selection:
-            f.select = True
-        else:
-            f.select = True
-            for loop in f.loops:
-                loop[uv_layer].select = True
-
-
-class DAE_OT_UVStackAndOffset(bpy.types.Operator):
-    bl_idname: str = "dae.uv_stack_and_offset"
-    bl_label: str = "Stack & Offset UVs (+1 X)"
-    bl_description: str = "Match selected UV islands to the placed island in 0-1 space and shift duplicates by +1 on X"
-    bl_options: set[str] = {'REGISTER', 'UNDO'}
-
-    offset_x: bpy.props.FloatProperty(name="X Offset", default=1.0)
-    exact_copy: bpy.props.BoolProperty(name="Exact Loop Copy", default=True)
-    match_scale: bpy.props.BoolProperty(name="Match Scale", default=True)
-
-    @classmethod
-    def poll(cls, context):
+    @property
+    def is_in_unit_square(self) -> bool:
         return (
-            context.active_object is not None
-            and context.active_object.mode == 'EDIT'
-            and context.area is not None
-            and context.area.type == 'IMAGE_EDITOR'
+            self.min_u >= -UV_EPS
+            and self.max_u <= 1.0 + UV_EPS
+            and self.min_v >= -UV_EPS
+            and self.max_v <= 1.0 + UV_EPS
         )
 
-    def execute(self, context):
-        sync_selection = context.scene.tool_settings.use_uv_select_sync
-        edit_objects = [
-            obj for obj in context.objects_in_mode_unique_data
-            if obj.type == 'MESH'
-        ]
+    @property
+    def area_2d(self) -> float:
+        return max(0.0, self.max_u - self.min_u) * max(0.0, self.max_v - self.min_v)
 
-        if not edit_objects:
-            self.report({'WARNING'}, "No mesh objects in Edit Mode.")
-            return {'CANCELLED'}
 
-        all_entries = []
-        for obj in edit_objects:
-            bm = bmesh.from_edit_mesh(obj.data)
-            uv_layer = bm.loops.layers.uv.verify()
-            for isl in get_uv_islands(bm, uv_layer, sync_selection, only_selected=True):
-                all_entries.append((obj, bm, uv_layer, isl))
+# ---------------------------------------------------------------------------
+# Blender 4.2+ / 5.0+ UV Selection Compatibility Helpers
+# ---------------------------------------------------------------------------
 
-        if len(all_entries) < 2:
-            self.report({'WARNING'}, "Select your placed master island plus at least one duplicate island.")
-            return {'CANCELLED'}
+def _is_loop_uv_selected(loop: bmesh.types.BMLoop, uv_layer) -> bool:
+    if hasattr(loop, "uv_select_vert"):
+        return bool(loop.uv_select_vert)
+    return bool(loop[uv_layer].select)
 
-        cursor = context.space_data.cursor_location.copy()
-        master_entry = None
-        for entry in all_entries:
-            _, _, uv_layer, isl = entry
-            min_v, max_v, _, _ = get_island_bounds(isl, uv_layer)
-            if min_v.x <= cursor.x <= max_v.x and min_v.y <= cursor.y <= max_v.y:
-                master_entry = entry
-                break
 
-        if master_entry is None:
-            in_bounds = []
-            for entry in all_entries:
-                _, _, uv_layer, isl = entry
-                _, _, center, _ = get_island_bounds(isl, uv_layer)
-                if 0.0 <= center.x <= 1.0 and 0.0 <= center.y <= 1.0:
-                    dist = (center - Vector((0.5, 0.5))).length
-                    in_bounds.append((dist, entry))
-            if in_bounds:
-                in_bounds.sort(key=lambda item: item[0])
-                master_entry = in_bounds[0][1]
+def _set_loop_uv_selected(loop: bmesh.types.BMLoop, uv_layer, state: bool) -> None:
+    if hasattr(loop, "uv_select_vert"):
+        loop.uv_select_vert = state
+        if hasattr(loop, "uv_select_edge"):
+            loop.uv_select_edge = state
+    else:
+        luv = loop[uv_layer]
+        luv.select = state
+        if hasattr(luv, "select_edge"):
+            luv.select_edge = state
 
-        if master_entry is None:
-            master_entry = min(
-                all_entries,
-                key=lambda e: (get_island_bounds(e[3], e[2])[2] - Vector((0.5, 0.5))).length
+
+def _set_face_uv_selected(face: bmesh.types.BMFace, uv_layer, state: bool) -> None:
+    if hasattr(face, "uv_select"):
+        face.uv_select = state
+    for loop in face.loops:
+        _set_loop_uv_selected(loop, uv_layer, state)
+
+
+def _deselect_all_uvs(bmeshes: dict[bpy.types.Object, bmesh.types.BMesh]) -> None:
+    for bm in bmeshes.values():
+        uv_layer = bm.loops.layers.uv.active
+        if not uv_layer:
+            continue
+        for face in bm.faces:
+            _set_face_uv_selected(face, uv_layer, False)
+
+
+def _flush_all_edit_meshes(bmeshes: dict[bpy.types.Object, bmesh.types.BMesh]) -> None:
+    for obj in bmeshes:
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+
+# ---------------------------------------------------------------------------
+# UV Island Extraction & Geometry Helpers
+# ---------------------------------------------------------------------------
+
+def _collect_uv_islands(
+    context: bpy.types.Context,
+) -> tuple[dict[bpy.types.Object, bmesh.types.BMesh], list[UVIsland], set[int]]:
+    """
+    Collect all visible UV islands across all mesh objects in Edit Mode.
+    Returns (bmeshes_by_obj, all_islands, selected_island_ids).
+    """
+    use_sync = context.scene.tool_settings.use_uv_select_sync
+    bmeshes: dict[bpy.types.Object, bmesh.types.BMesh] = {}
+    islands: list[UVIsland] = []
+    selected_island_ids: set[int] = set()
+
+    for obj in context.objects_in_mode_unique_data:
+        if obj.type != "MESH" or not obj.data:
+            continue
+
+        bm = bmesh.from_edit_mesh(obj.data)
+        uv_layer = bm.loops.layers.uv.active
+        if not uv_layer:
+            continue
+
+        bmeshes[obj] = bm
+        bm.faces.ensure_lookup_table()
+
+        visible_faces = {
+            f for f in bm.faces if not f.hide and (use_sync or f.select)
+        }
+        visited: set[bmesh.types.BMFace] = set()
+
+        for seed_face in visible_faces:
+            if seed_face in visited:
+                continue
+
+            island_faces: list[bmesh.types.BMFace] = []
+            queue = deque([seed_face])
+            visited.add(seed_face)
+
+            while queue:
+                face = queue.popleft()
+                island_faces.append(face)
+
+                for loop in face.loops:
+                    v_a = loop.vert
+                    v_b = loop.link_loop_next.vert
+                    uv_a = loop[uv_layer].uv
+                    uv_b = loop.link_loop_next[uv_layer].uv
+
+                    for linked_loop in loop.edge.link_loops:
+                        other_face = linked_loop.face
+                        if other_face not in visible_faces or other_face in visited:
+                            continue
+
+                        # Verify shared vertices have welded UVs across this edge
+                        other_uv_a = None
+                        other_uv_b = None
+                        for ol in other_face.loops:
+                            if ol.vert == v_a:
+                                other_uv_a = ol[uv_layer].uv
+                            elif ol.vert == v_b:
+                                other_uv_b = ol[uv_layer].uv
+
+                        if (
+                            other_uv_a is not None
+                            and other_uv_b is not None
+                            and (uv_a - other_uv_a).length_squared <= WELD_EPS_SQ
+                            and (uv_b - other_uv_b).length_squared <= WELD_EPS_SQ
+                        ):
+                            visited.add(other_face)
+                            queue.append(other_face)
+
+            min_u = float("inf")
+            min_v = float("inf")
+            max_u = float("-inf")
+            max_v = float("-inf")
+            uv_sum = Vector((0.0, 0.0))
+            loop_count = 0
+            raw_uvs: list[Vector] = []
+            is_selected = False
+
+            for face in island_faces:
+                if use_sync and face.select:
+                    is_selected = True
+                for loop in face.loops:
+                    uv = loop[uv_layer].uv
+                    raw_uvs.append(uv.copy())
+                    min_u = min(min_u, uv.x)
+                    min_v = min(min_v, uv.y)
+                    max_u = max(max_u, uv.x)
+                    max_v = max(max_v, uv.y)
+                    uv_sum += uv
+                    loop_count += 1
+                    if not use_sync and _is_loop_uv_selected(loop, uv_layer):
+                        is_selected = True
+
+            centroid = uv_sum / max(1, loop_count)
+            signature = tuple(
+                sorted(
+                    (
+                        round((uv.x - min_u) / UV_EPS),
+                        round((uv.y - min_v) / UV_EPS),
+                    )
+                    for uv in raw_uvs
+                )
             )
 
-        _, _, m_uv_layer, master_island = master_entry
-        _, _, m_center, m_size = get_island_bounds(master_island, m_uv_layer)
-        offset = Vector((self.offset_x, 0.0))
+            island = UVIsland(
+                obj=obj,
+                faces=island_faces,
+                min_u=min_u,
+                min_v=min_v,
+                max_u=max_u,
+                max_v=max_v,
+                centroid=centroid,
+                loop_count=loop_count,
+                signature=signature,
+            )
+            islands.append(island)
+            if is_selected:
+                selected_island_ids.add(id(island))
 
-        updated_meshes = set()
-        stacked_count = 0
+    return bmeshes, islands, selected_island_ids
 
-        for obj, bm, uv_layer, isl in all_entries:
-            if isl is master_island:
-                continue
 
-            if self.exact_copy and try_exact_topology_copy(master_island, m_uv_layer, isl, uv_layer, offset):
-                updated_meshes.add(obj.data)
-                stacked_count += 1
-                continue
+def _get_image_editor_override(context: bpy.types.Context):
+    """Ensure UV operators have a valid IMAGE_EDITOR area/region context."""
+    if context.area and context.area.type == "IMAGE_EDITOR":
+        return nullcontext()
 
-            _, _, i_center, i_size = get_island_bounds(isl, uv_layer)
-            if self.match_scale and i_size.x > 1e-6 and i_size.y > 1e-6:
-                scale = ((m_size.x / i_size.x) + (m_size.y / i_size.y)) * 0.5
-            else:
-                scale = 1.0
+    if context.window and context.window.screen:
+        for area in context.window.screen.areas:
+            if area.type == "IMAGE_EDITOR":
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if region:
+                    return context.temp_override(area=area, region=region)
+                return context.temp_override(area=area)
 
-            for f in isl:
-                for loop in f.loops:
-                    uv = loop[uv_layer].uv
-                    loop[uv_layer].uv = m_center + (uv - i_center) * scale + offset
+    return nullcontext()
 
-            updated_meshes.add(obj.data)
-            stacked_count += 1
 
-        for mesh_data in updated_meshes:
-            bmesh.update_edit_mesh(mesh_data)
+def _point_in_poly_2d(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    n = len(poly)
+    if n < 3:
+        return False
+    inside = False
+    x1, y1 = poly[-1]
+    for x2, y2 in poly:
+        if ((y2 > py) != (y1 > py)) and (
+            px < (x1 - x2) * (py - y2) / (y1 - y2 + 1e-30) + x2
+        ):
+            inside = not inside
+        x1, y1 = x2, y2
+    return inside
 
-        self.report({'INFO'}, f"Stacked and shifted {stacked_count} island(s) by X+{self.offset_x}")
-        return {'FINISHED'}
+
+def _dist_to_segment_sq(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    dx = bx - ax
+    dy = by - ay
+    len_sq = dx * dx + dy * dy
+    if len_sq == 0.0:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len_sq))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return (px - proj_x) ** 2 + (py - proj_y) ** 2
+
+
+def _find_island_at_cursor(
+    context: bpy.types.Context,
+    event: bpy.types.Event,
+    bmeshes: dict[bpy.types.Object, bmesh.types.BMesh],
+    islands: list[UVIsland],
+) -> UVIsland | None:
+    """Return the UV island directly under the mouse cursor in the UV Editor."""
+    region = context.region
+    if not region or not hasattr(region, "view2d"):
+        return None
+
+    mx = float(event.mouse_region_x)
+    my = float(event.mouse_region_y)
+    uv_x, uv_y = region.view2d.region_to_view(mx, my)
+
+    # 1. Exact 2D polygon hit test
+    for island in islands:
+        if not (
+            island.min_u - UV_EPS <= uv_x <= island.max_u + UV_EPS
+            and island.min_v - UV_EPS <= uv_y <= island.max_v + UV_EPS
+        ):
+            continue
+
+        bm = bmeshes[island.obj]
+        uv_layer = bm.loops.layers.uv.active
+        for face in island.faces:
+            poly = [(l[uv_layer].uv.x, l[uv_layer].uv.y) for l in face.loops]
+            if _point_in_poly_2d(uv_x, uv_y, poly):
+                return island
+
+    # 2. Screen-space proximity fallback (for thin edges / seams)
+    best_island: UVIsland | None = None
+    best_dist_sq = HOVER_PIXEL_RADIUS * HOVER_PIXEL_RADIUS
+
+    for island in islands:
+        bm = bmeshes[island.obj]
+        uv_layer = bm.loops.layers.uv.active
+        for face in island.faces:
+            loops = face.loops
+            for i, loop in enumerate(loops):
+                uv1 = loop[uv_layer].uv
+                uv2 = loops[(i + 1) % len(loops)][uv_layer].uv
+                sx1, sy1 = region.view2d.view_to_region(uv1.x, uv1.y, clip=False)
+                sx2, sy2 = region.view2d.view_to_region(uv2.x, uv2.y, clip=False)
+                d_sq = _dist_to_segment_sq(mx, my, sx1, sy1, sx2, sy2)
+                if d_sq <= best_dist_sq:
+                    best_dist_sq = d_sq
+                    best_island = island
+
+    return best_island
+
+
+def _islands_are_stacked_pair(a: UVIsland, b: UVIsland) -> bool:
+    """
+    Check if two UV islands are stacked copies (either directly overlapping or
+    stacked onto a master and shifted by an integer X tile offset such as +1.0).
+    """
+    if len(a.faces) != len(b.faces) or a.loop_count != b.loop_count:
+        return False
+    if a.signature != b.signature:
+        return False
+
+    du = b.min_u - a.min_u
+    dv = b.min_v - a.min_v
+
+    # Same V row and integer X shift (covers 0.0 overlap as well as G X ±1, ±2, ...)
+    if abs(dv) <= UV_EPS and abs(du - round(du)) <= UV_EPS:
+        return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Operators
+# ---------------------------------------------------------------------------
+
+class DAE_OT_UVStackAndOffset(bpy.types.Operator):
+    bl_idname = "dae.uv_stack_and_offset"
+    bl_label = "Stack & Offset UVs (+1 X)"
+    bl_description = (
+        "Copy UVs from the selected master island in 0-1 space, paste onto other "
+        "selected islands to stack them, and shift the duplicates by +1 on X"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return context.mode == "EDIT_MESH" and context.active_object is not None
+
+    def execute(self, context: bpy.types.Context):
+        bmeshes, islands, selected_ids = _collect_uv_islands(context)
+        selected_islands = [isl for isl in islands if id(isl) in selected_ids]
+
+        if not selected_islands:
+            self.report({"WARNING"}, "No UV islands selected.")
+            return {"CANCELLED"}
+
+        unit_square_islands = [isl for isl in selected_islands if isl.is_in_unit_square]
+        if not unit_square_islands:
+            self.report(
+                {"WARNING"},
+                "No selected UV island found inside the 0-1 UV space.",
+            )
+            return {"CANCELLED"}
+
+        # Pick master island (prefer active face's island if inside 0-1, else largest)
+        master_island = None
+        for isl in unit_square_islands:
+            bm = bmeshes[isl.obj]
+            if bm.faces.active in isl.faces:
+                master_island = isl
+                break
+        if master_island is None:
+            master_island = max(unit_square_islands, key=lambda isl: isl.area_2d)
+
+        target_islands = [isl for isl in selected_islands if isl is not master_island]
+        if not target_islands:
+            self.report(
+                {"WARNING"},
+                "Select at least one additional UV island to stack onto the master island.",
+            )
+            return {"CANCELLED"}
+
+        tool_settings = context.scene.tool_settings
+        prev_sync = tool_settings.use_uv_select_sync
+
+        # Preserve 3D face selections and temporarily disable UV sync so all
+        # selected islands stay visible in the UV Editor during individual paste calls
+        orig_face_selection: dict[bpy.types.Object, list[bool]] = {}
+        for obj, bm in bmeshes.items():
+            orig_face_selection[obj] = [f.select for f in bm.faces]
+            if prev_sync:
+                for f in bm.faces:
+                    f.select = False
+
+        if prev_sync:
+            for isl in selected_islands:
+                for f in isl.faces:
+                    f.select = True
+            tool_settings.use_uv_select_sync = False
+
+        pasted_islands: list[UVIsland] = []
+        failed_count = 0
+
+        with _get_image_editor_override(context):
+            # 1. Select only the master island and run Blender's UV > Copy UVs
+            _deselect_all_uvs(bmeshes)
+            master_bm = bmeshes[master_island.obj]
+            master_uv = master_bm.loops.layers.uv.active
+            for face in master_island.faces:
+                _set_face_uv_selected(face, master_uv, True)
+            _flush_all_edit_meshes(bmeshes)
+
+            try:
+                bpy.ops.uv.copy()
+            except RuntimeError as exc:
+                tool_settings.use_uv_select_sync = prev_sync
+                for obj, bm in bmeshes.items():
+                    for f, was_sel in zip(bm.faces, orig_face_selection[obj]):
+                        f.select = was_sel
+                _flush_all_edit_meshes(bmeshes)
+                self.report({"WARNING"}, f"Could not copy master UVs: {exc}")
+                return {"CANCELLED"}
+
+            # 2. For each other selected island: select it, run UV > Paste UVs,
+            #    and shift the stacked island by +1.0 on X (G X 1)
+            for target in target_islands:
+                _deselect_all_uvs(bmeshes)
+                target_bm = bmeshes[target.obj]
+                target_uv = target_bm.loops.layers.uv.active
+                for face in target.faces:
+                    _set_face_uv_selected(face, target_uv, True)
+                _flush_all_edit_meshes(bmeshes)
+
+                try:
+                    bpy.ops.uv.paste()
+                except RuntimeError:
+                    failed_count += 1
+                    continue
+
+                # Refresh UV layer reference after operator execution and move G X 1
+                target_bm = bmesh.from_edit_mesh(target.obj.data)
+                bmeshes[target.obj] = target_bm
+                target_uv = target_bm.loops.layers.uv.active
+                for face in target.faces:
+                    for loop in face.loops:
+                        loop[target_uv].uv.x += 1.0
+
+                pasted_islands.append(target)
+
+        # 3. Restore UV sync / 3D selection and leave the stacked+offset islands selected
+        for obj, bm in bmeshes.items():
+            for f, was_sel in zip(bm.faces, orig_face_selection[obj]):
+                f.select = was_sel
+
+        tool_settings.use_uv_select_sync = prev_sync
+
+        if prev_sync:
+            for bm in bmeshes.values():
+                for v in bm.verts:
+                    v.select = False
+                for e in bm.edges:
+                    e.select = False
+                for f in bm.faces:
+                    f.select = False
+            for isl in pasted_islands:
+                for f in isl.faces:
+                    f.select = True
+            for bm in bmeshes.values():
+                bm.select_flush_mode()
+        else:
+            _deselect_all_uvs(bmeshes)
+            for isl in pasted_islands:
+                bm = bmeshes[isl.obj]
+                uv_layer = bm.loops.layers.uv.active
+                for face in isl.faces:
+                    _set_face_uv_selected(face, uv_layer, True)
+
+        _flush_all_edit_meshes(bmeshes)
+
+        if failed_count > 0:
+            self.report(
+                {"WARNING"},
+                f"Stacked & offset {len(pasted_islands)} island(s); "
+                f"skipped {failed_count} island(s) with mismatched topology.",
+            )
+        else:
+            self.report(
+                {"INFO"},
+                f"Stacked and offset {len(pasted_islands)} UV island(s) (+1.0 X).",
+            )
+        return {"FINISHED"}
 
 
 class DAE_OT_SelectUVStackGroup(bpy.types.Operator):
-    bl_idname: str = "dae.select_uv_stack_group"
-    bl_label: str = "Select Master & Stacked UVs"
-    bl_description: str = "Select the master UV island and all matching integer-offset stacked duplicates"
-    bl_options: set[str] = {'REGISTER', 'UNDO'}
+    bl_idname = "dae.select_uv_stack_group"
+    bl_label = "Select Master & Stacked UVs"
+    bl_description = (
+        "Hover over any UV island to select it along with its master and all "
+        "stacked duplicate UV islands"
+    )
+    bl_options = {"REGISTER", "UNDO"}
 
-    tolerance: bpy.props.FloatProperty(name="Tolerance", default=0.001, min=0.00001, max=0.1)
+    extend: bpy.props.BoolProperty(
+        name="Extend Selection",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
 
     @classmethod
-    def poll(cls, context):
-        return (
-            context.active_object is not None
-            and context.active_object.mode == 'EDIT'
-            and context.area is not None
-            and context.area.type == 'IMAGE_EDITOR'
-        )
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return context.mode == "EDIT_MESH" and context.active_object is not None
 
-    def execute(self, context):
-        sync_selection = context.scene.tool_settings.use_uv_select_sync
-        edit_objects = [
-            obj for obj in context.objects_in_mode_unique_data
-            if obj.type == 'MESH'
-        ]
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
+        self.extend = bool(event.shift)
+        bmeshes, islands, _ = _collect_uv_islands(context)
 
-        if not edit_objects:
-            self.report({'WARNING'}, "No mesh objects in Edit Mode.")
-            return {'CANCELLED'}
+        if not islands:
+            self.report({"WARNING"}, "No UV islands visible in the UV Editor.")
+            return {"CANCELLED"}
 
-        selected_signatures = []
-        all_mesh_islands = []
+        hovered_island = _find_island_at_cursor(context, event, bmeshes, islands)
+        if hovered_island is None:
+            self.report({"WARNING"}, "No UV island found under the cursor.")
+            return {"CANCELLED"}
 
-        for obj in edit_objects:
-            bm = bmesh.from_edit_mesh(obj.data)
-            uv_layer = bm.loops.layers.uv.verify()
+        return self._select_group(context, bmeshes, islands, [hovered_island])
 
-            sel_islands = get_uv_islands(bm, uv_layer, sync_selection, only_selected=True)
-            for isl in sel_islands:
-                _, _, center, size = get_island_bounds(isl, uv_layer)
-                # Normalize X modulo 1.0 so master (0..1) and offset copies (1..2, 2..3) share a signature
-                norm_center = Vector((center.x % 1.0, center.y))
-                selected_signatures.append((norm_center, size, len(isl)))
+    def execute(self, context: bpy.types.Context):
+        # Fallback when triggered from a menu rather than cursor hover
+        bmeshes, islands, selected_ids = _collect_uv_islands(context)
+        seed_islands = [isl for isl in islands if id(isl) in selected_ids]
 
-            for isl in get_uv_islands(bm, uv_layer, sync_selection, only_selected=False):
-                all_mesh_islands.append((obj, bm, uv_layer, isl))
+        if not seed_islands:
+            self.report({"WARNING"}, "Hover over or select a UV island first.")
+            return {"CANCELLED"}
 
-        if not selected_signatures:
-            self.report({'WARNING'}, "Select at least one island in a stack first.")
-            return {'CANCELLED'}
+        return self._select_group(context, bmeshes, islands, seed_islands)
 
-        updated_meshes = set()
-        matched_count = 0
+    def _select_group(
+        self,
+        context: bpy.types.Context,
+        bmeshes: dict[bpy.types.Object, bmesh.types.BMesh],
+        islands: list[UVIsland],
+        seed_islands: list[UVIsland],
+    ):
+        matched_islands: list[UVIsland] = []
+        matched_ids: set[int] = set()
 
-        for obj, bm, uv_layer, isl in all_mesh_islands:
-            _, _, center, size = get_island_bounds(isl, uv_layer)
-            norm_center = Vector((center.x % 1.0, center.y))
-            face_count = len(isl)
+        # Also recognize any off-grid cluster that already has 2+ islands stacked together
+        cluster_counts: dict[tuple[tuple[tuple[int, int], ...], int, int], int] = {}
+        for isl in islands:
+            key = (
+                isl.signature,
+                round(isl.min_u / UV_EPS),
+                round(isl.min_v / UV_EPS),
+            )
+            cluster_counts[key] = cluster_counts.get(key, 0) + 1
 
-            for sig_center, sig_size, sig_faces in selected_signatures:
-                if face_count != sig_faces:
+        for seed in seed_islands:
+            seed_cluster_key = (
+                seed.signature,
+                round(seed.min_u / UV_EPS),
+                round(seed.min_v / UV_EPS),
+            )
+            seed_is_multi_stacked = cluster_counts.get(seed_cluster_key, 0) >= 2
+
+            for candidate in islands:
+                if id(candidate) in matched_ids:
                     continue
-                # Handle wrap-around near 0.0 / 1.0 boundary cleanly
-                dx = abs(norm_center.x - sig_center.x)
-                dx = min(dx, 1.0 - dx)
-                dy = abs(norm_center.y - sig_center.y)
-                if (
-                    dx <= self.tolerance
-                    and dy <= self.tolerance
-                    and abs(size.x - sig_size.x) <= self.tolerance
-                    and abs(size.y - sig_size.y) <= self.tolerance
-                ):
-                    select_island(isl, uv_layer, sync_selection)
-                    updated_meshes.add(obj.data)
-                    matched_count += 1
-                    break
+                cand_cluster_key = (
+                    candidate.signature,
+                    round(candidate.min_u / UV_EPS),
+                    round(candidate.min_v / UV_EPS),
+                )
+                same_offgrid_stack = (
+                    seed.signature == candidate.signature
+                    and len(seed.faces) == len(candidate.faces)
+                    and (
+                        seed_is_multi_stacked
+                        or cluster_counts.get(cand_cluster_key, 0) >= 2
+                    )
+                )
+                if _islands_are_stacked_pair(seed, candidate) or same_offgrid_stack:
+                    matched_islands.append(candidate)
+                    matched_ids.add(id(candidate))
 
-        for mesh_data in updated_meshes:
-            bmesh.update_edit_mesh(mesh_data)
+        use_sync = context.scene.tool_settings.use_uv_select_sync
 
-        self.report({'INFO'}, f"Selected {matched_count} stacked island(s).")
-        return {'FINISHED'}
+        if use_sync:
+            if not self.extend:
+                for bm in bmeshes.values():
+                    for v in bm.verts:
+                        v.select = False
+                    for e in bm.edges:
+                        e.select = False
+                    for f in bm.faces:
+                        f.select = False
+
+            for isl in matched_islands:
+                for f in isl.faces:
+                    f.select = True
+
+            for bm in bmeshes.values():
+                bm.select_flush_mode()
+        else:
+            if not self.extend:
+                _deselect_all_uvs(bmeshes)
+
+            for isl in matched_islands:
+                bm = bmeshes[isl.obj]
+                uv_layer = bm.loops.layers.uv.active
+                for face in isl.faces:
+                    _set_face_uv_selected(face, uv_layer, True)
+
+        _flush_all_edit_meshes(bmeshes)
+        self.report({"INFO"}, f"Selected {len(matched_islands)} stacked UV island(s).")
+        return {"FINISHED"}
 
 
-class DAE_PT_UVStackPanel(bpy.types.Panel):
-    bl_label = "UV Stack"
-    bl_idname = "DAE_PT_UVStackPanel"
-    bl_space_type = 'IMAGE_EDITOR'
-    bl_region_type = 'UI'
-    bl_category = 'DAE Toolkit'
+# ---------------------------------------------------------------------------
+# UV Editor Right-Click Menu Integration & Registration
+# ---------------------------------------------------------------------------
 
-    def draw(self, context):
-        layout = self.layout
-        col = layout.column(align=True)
-        col.operator(DAE_OT_UVStackAndOffset.bl_idname, icon='UV_SYNC_SELECT')
-        col.operator(DAE_OT_SelectUVStackGroup.bl_idname, icon='RESTRICT_SELECT_OFF')
-
-
-def menu_func(self, context):
-    self.layout.separator()
-    self.layout.operator(DAE_OT_UVStackAndOffset.bl_idname, icon='UV_SYNC_SELECT')
-    self.layout.operator(DAE_OT_SelectUVStackGroup.bl_idname, icon='RESTRICT_SELECT_OFF')
+def _draw_uv_context_menu(self, context):
+    layout = self.layout
+    layout.separator()
+    layout.operator(DAE_OT_UVStackAndOffset.bl_idname, icon="UV_SYNC_SELECT")
+    layout.operator(DAE_OT_SelectUVStackGroup.bl_idname, icon="SELECT_EXTEND")
 
 
 classes = (
     DAE_OT_UVStackAndOffset,
     DAE_OT_SelectUVStackGroup,
-    DAE_PT_UVStackPanel,
 )
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
-    bpy.types.IMAGE_MT_uvs_context_menu.append(menu_func)
+    if hasattr(bpy.types, "IMAGE_MT_uvs_context_menu"):
+        bpy.types.IMAGE_MT_uvs_context_menu.append(_draw_uv_context_menu)
 
 
 def unregister():
-    bpy.types.IMAGE_MT_uvs_context_menu.remove(menu_func)
+    if hasattr(bpy.types, "IMAGE_MT_uvs_context_menu"):
+        bpy.types.IMAGE_MT_uvs_context_menu.remove(_draw_uv_context_menu)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
