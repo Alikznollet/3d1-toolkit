@@ -38,9 +38,13 @@ def register():
         # UV Editor Keymaps (Blender's internal UV Editor keymap uses space_type="EMPTY")
         km_uv = kc.keymaps.new(name="UV Editor", space_type="EMPTY")
 
-        # UV Stack & Offset Hotkey (Ctrl + Shift + D)
+        # UV Stack & Offset Hotkey (Ctrl + Shift + X)
         kmi_uv_stack = km_uv.keymap_items.new("dae.uv_stack_and_offset", type="X", value="PRESS", ctrl=True, shift=True)
         addon_keymaps.append((km_uv, kmi_uv_stack))
+
+        # Select Stacked Group Hotkey (Ctrl + Alt + X)
+        kmi_uv_select_stack = km_uv.keymap_items.new("dae.select_uv_stack_group", type="X", value="PRESS", ctrl=True, alt=True)
+        addon_keymaps.append((km_uv, kmi_uv_select_stack))
 
 
 def unregister():
