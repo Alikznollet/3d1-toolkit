@@ -3,11 +3,13 @@ import bmesh
 from mathutils import Vector
 
 
-def get_selected_uv_islands(bm, uv_layer, sync_selection):
-    """Groups UV-selected faces into UV islands based on shared UV coordinates."""
+def get_uv_islands(bm, uv_layer, sync_selection, only_selected=True):
+    """Groups faces into UV islands based on shared UV coordinates."""
     candidate_faces = []
     for f in bm.faces:
-        if sync_selection:
+        if not only_selected:
+            candidate_faces.append(f)
+        elif sync_selection:
             if f.select:
                 candidate_faces.append(f)
         else:
@@ -20,7 +22,7 @@ def get_selected_uv_islands(bm, uv_layer, sync_selection):
 
     for f in candidate_faces:
         for loop in f.loops:
-            if not sync_selection and not loop[uv_layer].select:
+            if only_selected and not sync_selection and not loop[uv_layer].select:
                 continue
             uv = loop[uv_layer].uv
             key = (loop.vert.index, round(uv.x, 5), round(uv.y, 5))
@@ -61,7 +63,6 @@ def try_exact_topology_copy(master_island, m_uv_layer, target_island, t_uv_layer
     if len(master_island) != len(target_island):
         return False
 
-    # Sort faces deterministically by index so copied meshes align loop-for-loop
     m_faces = sorted(master_island, key=lambda f: f.index)
     t_faces = sorted(target_island, key=lambda f: f.index)
 
@@ -74,6 +75,17 @@ def try_exact_topology_copy(master_island, m_uv_layer, target_island, t_uv_layer
             tl[t_uv_layer].uv = ml[m_uv_layer].uv + offset
 
     return True
+
+
+def select_island(island, uv_layer, sync_selection):
+    """Selects all faces/loops of a UV island."""
+    for f in island:
+        if sync_selection:
+            f.select = True
+        else:
+            f.select = True
+            for loop in f.loops:
+                loop[uv_layer].select = True
 
 
 class DAE_OT_UVStackAndOffset(bpy.types.Operator):
@@ -110,14 +122,13 @@ class DAE_OT_UVStackAndOffset(bpy.types.Operator):
         for obj in edit_objects:
             bm = bmesh.from_edit_mesh(obj.data)
             uv_layer = bm.loops.layers.uv.verify()
-            for isl in get_selected_uv_islands(bm, uv_layer, sync_selection):
+            for isl in get_uv_islands(bm, uv_layer, sync_selection, only_selected=True):
                 all_entries.append((obj, bm, uv_layer, isl))
 
         if len(all_entries) < 2:
             self.report({'WARNING'}, "Select your placed master island plus at least one duplicate island.")
             return {'CANCELLED'}
 
-        # 1. Check if the 2D cursor is inside one of the selected islands' bounding boxes
         cursor = context.space_data.cursor_location.copy()
         master_entry = None
         for entry in all_entries:
@@ -127,7 +138,6 @@ class DAE_OT_UVStackAndOffset(bpy.types.Operator):
                 master_entry = entry
                 break
 
-        # 2. Otherwise pick the selected island inside the 0..1 square closest to (0.5, 0.5)
         if master_entry is None:
             in_bounds = []
             for entry in all_entries:
@@ -140,7 +150,6 @@ class DAE_OT_UVStackAndOffset(bpy.types.Operator):
                 in_bounds.sort(key=lambda item: item[0])
                 master_entry = in_bounds[0][1]
 
-        # 3. Last-resort fallback: pick whichever island is closest to (0.5, 0.5)
         if master_entry is None:
             master_entry = min(
                 all_entries,
@@ -158,13 +167,11 @@ class DAE_OT_UVStackAndOffset(bpy.types.Operator):
             if isl is master_island:
                 continue
 
-            # Fast exact 1:1 UV coordinate copy for duplicated meshes/elements
             if self.exact_copy and try_exact_topology_copy(master_island, m_uv_layer, isl, uv_layer, offset):
                 updated_meshes.add(obj.data)
                 stacked_count += 1
                 continue
 
-            # Fallback: uniform scale + center alignment (never rotates or squishes)
             _, _, i_center, i_size = get_island_bounds(isl, uv_layer)
             if self.match_scale and i_size.x > 1e-6 and i_size.y > 1e-6:
                 scale = ((m_size.x / i_size.x) + (m_size.y / i_size.y)) * 0.5
@@ -186,6 +193,88 @@ class DAE_OT_UVStackAndOffset(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class DAE_OT_SelectUVStackGroup(bpy.types.Operator):
+    bl_idname: str = "dae.select_uv_stack_group"
+    bl_label: str = "Select Master & Stacked UVs"
+    bl_description: str = "Select the master UV island and all matching integer-offset stacked duplicates"
+    bl_options: set[str] = {'REGISTER', 'UNDO'}
+
+    tolerance: bpy.props.FloatProperty(name="Tolerance", default=0.001, min=0.00001, max=0.1)
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.active_object is not None
+            and context.active_object.mode == 'EDIT'
+            and context.area is not None
+            and context.area.type == 'IMAGE_EDITOR'
+        )
+
+    def execute(self, context):
+        sync_selection = context.scene.tool_settings.use_uv_select_sync
+        edit_objects = [
+            obj for obj in context.objects_in_mode_unique_data
+            if obj.type == 'MESH'
+        ]
+
+        if not edit_objects:
+            self.report({'WARNING'}, "No mesh objects in Edit Mode.")
+            return {'CANCELLED'}
+
+        selected_signatures = []
+        all_mesh_islands = []
+
+        for obj in edit_objects:
+            bm = bmesh.from_edit_mesh(obj.data)
+            uv_layer = bm.loops.layers.uv.verify()
+
+            sel_islands = get_uv_islands(bm, uv_layer, sync_selection, only_selected=True)
+            for isl in sel_islands:
+                _, _, center, size = get_island_bounds(isl, uv_layer)
+                # Normalize X modulo 1.0 so master (0..1) and offset copies (1..2, 2..3) share a signature
+                norm_center = Vector((center.x % 1.0, center.y))
+                selected_signatures.append((norm_center, size, len(isl)))
+
+            for isl in get_uv_islands(bm, uv_layer, sync_selection, only_selected=False):
+                all_mesh_islands.append((obj, bm, uv_layer, isl))
+
+        if not selected_signatures:
+            self.report({'WARNING'}, "Select at least one island in a stack first.")
+            return {'CANCELLED'}
+
+        updated_meshes = set()
+        matched_count = 0
+
+        for obj, bm, uv_layer, isl in all_mesh_islands:
+            _, _, center, size = get_island_bounds(isl, uv_layer)
+            norm_center = Vector((center.x % 1.0, center.y))
+            face_count = len(isl)
+
+            for sig_center, sig_size, sig_faces in selected_signatures:
+                if face_count != sig_faces:
+                    continue
+                # Handle wrap-around near 0.0 / 1.0 boundary cleanly
+                dx = abs(norm_center.x - sig_center.x)
+                dx = min(dx, 1.0 - dx)
+                dy = abs(norm_center.y - sig_center.y)
+                if (
+                    dx <= self.tolerance
+                    and dy <= self.tolerance
+                    and abs(size.x - sig_size.x) <= self.tolerance
+                    and abs(size.y - sig_size.y) <= self.tolerance
+                ):
+                    select_island(isl, uv_layer, sync_selection)
+                    updated_meshes.add(obj.data)
+                    matched_count += 1
+                    break
+
+        for mesh_data in updated_meshes:
+            bmesh.update_edit_mesh(mesh_data)
+
+        self.report({'INFO'}, f"Selected {matched_count} stacked island(s).")
+        return {'FINISHED'}
+
+
 class DAE_PT_UVStackPanel(bpy.types.Panel):
     bl_label = "UV Stack"
     bl_idname = "DAE_PT_UVStackPanel"
@@ -195,16 +284,20 @@ class DAE_PT_UVStackPanel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        layout.operator(DAE_OT_UVStackAndOffset.bl_idname, icon='UV_SYNC_SELECT')
+        col = layout.column(align=True)
+        col.operator(DAE_OT_UVStackAndOffset.bl_idname, icon='UV_SYNC_SELECT')
+        col.operator(DAE_OT_SelectUVStackGroup.bl_idname, icon='RESTRICT_SELECT_OFF')
 
 
 def menu_func(self, context):
     self.layout.separator()
     self.layout.operator(DAE_OT_UVStackAndOffset.bl_idname, icon='UV_SYNC_SELECT')
+    self.layout.operator(DAE_OT_SelectUVStackGroup.bl_idname, icon='RESTRICT_SELECT_OFF')
 
 
 classes = (
     DAE_OT_UVStackAndOffset,
+    DAE_OT_SelectUVStackGroup,
     DAE_PT_UVStackPanel,
 )
 
