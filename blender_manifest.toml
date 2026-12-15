@@ -1,11 +1,11 @@
 schema_version = "1.0.0"
 id = "alikz_3d1_toolkit"
-version = "1.0.0"
+version = "1.1.0"
 name = "Alikz' 3D1 Toolkit"
 tagline = "A bundle of tools tailored to making aspects of the 3D1 workflow faster, less tedious and less stressful."
 maintainer = "Alexander Nollet"
 type = "add-on"
-tags = ["3D View", "Mesh"]
+tags = ["3D View", "Mesh", "UV"]
 blender_version_min = "4.2.0"
 license = ["GPL-3.0-or-later"]
-website = "https://github.com/Alikznollet/dae-3d1-pre-flight"
+website = "https://github.com/Alikznollet/3d1-toolkit"
