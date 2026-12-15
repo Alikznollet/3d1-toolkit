@@ -59,6 +59,8 @@ def _set_loop_uv_selected(loop: bmesh.types.BMLoop, uv_layer, state: bool) -> No
 
 
 def _set_face_uv_selected(face: bmesh.types.BMFace, uv_layer, state: bool) -> None:
+    if hasattr(face, "uv_select_face"):
+        face.uv_select_face = state
     if hasattr(face, "uv_select"):
         face.uv_select = state
     for loop in face.loops:
@@ -582,6 +584,7 @@ class DAE_OT_SelectUVStackGroup(bpy.types.Operator):
 
         if use_sync:
             if not self.extend:
+                _deselect_all_uvs(bmeshes)
                 for bm in bmeshes.values():
                     for v in bm.verts:
                         v.select = False
@@ -591,11 +594,21 @@ class DAE_OT_SelectUVStackGroup(bpy.types.Operator):
                         f.select = False
 
             for isl in matched_islands:
+                bm = bmeshes[isl.obj]
+                uv_layer = bm.loops.layers.uv.active
                 for f in isl.faces:
                     f.select = True
+                    for e in f.edges:
+                        e.select = True
+                    for v in f.verts:
+                        v.select = True
+                    if uv_layer:
+                        _set_face_uv_selected(f, uv_layer, True)
 
             for bm in bmeshes.values():
-                bm.select_flush_mode()
+                bm.select_flush(True)
+                if hasattr(bm, "uv_select_sync_from_mesh"):
+                    bm.uv_select_sync_from_mesh()
         else:
             if not self.extend:
                 _deselect_all_uvs(bmeshes)
@@ -606,7 +619,19 @@ class DAE_OT_SelectUVStackGroup(bpy.types.Operator):
                 for face in isl.faces:
                     _set_face_uv_selected(face, uv_layer, True)
 
+            for bm in bmeshes.values():
+                if hasattr(bm, "uv_select_flush_shared"):
+                    bm.uv_select_flush_shared()
+                if hasattr(bm, "uv_select_flush"):
+                    bm.uv_select_flush()
+
         _flush_all_edit_meshes(bmeshes)
+
+        if context.window and context.window.screen:
+            for area in context.window.screen.areas:
+                if area.type in {"IMAGE_EDITOR", "VIEW_3D"}:
+                    area.tag_redraw()
+
         self.report({"INFO"}, f"Selected {len(matched_islands)} stacked UV island(s).")
         return {"FINISHED"}
 
